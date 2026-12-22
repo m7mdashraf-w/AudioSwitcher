@@ -6,6 +6,10 @@ Press one hotkey to move between your headset and your speakers, and a second on
 
 ![The overlay](screenshots/overlay.png)
 
+Everything is set in one window, opened by left-clicking the tray icon:
+
+![The settings window](screenshots/settings.png)
+
 ## What it does
 
 - **Two global hotkeys**: one cycles the default output device, one cycles the default input device (microphone). Either can be turned off.
@@ -20,10 +24,9 @@ Press one hotkey to move between your headset and your speakers, and a second on
 - **Mouse wheel over the panel** moves the volume in small steps, 2% a notch, on the output and the input panel alike. The panel does not move and the number follows the wheel the same way it follows the drag. The notch is used by the panel, so the app underneath does not scroll.
 - **A tray icon and a real settings window.** Left-click the tray icon to open Settings: both hotkeys, the output and input devices, the overlay and how long it stays, and Start with Windows. It is laid out in sections with a switch for every setting, follows the Windows light or dark theme including the title bar, and Save applies everything immediately: no file to edit and no restart.
 - **Devices are a list, not a filter.** Every output and input device the app finds is listed with a switch; click anywhere on a row to take that device in or out of the cycle. No names to type and no syntax to learn. The list refreshes when devices come and go, and it keeps the switches you already set.
-- **Start with Windows is a real logon task.** Ticking the box registers the scheduled task, unticking it removes the task, and the box reads the task's actual state when the window opens, so a task deleted by hand shows as off.
+- **Start with Windows is a real logon task.** Switching it on registers the scheduled task, switching it off removes the task, and the window reads the task's actual state when it opens, so a task deleted by hand shows as off. This is the same task `install.ps1` creates.
 - **Names that tell two devices apart.** When two devices would look the same on screen ("Speaker" and "speakers"), the panel shows the hardware instead: "Realtek Audio", "DualSense Wireless Controller".
 - **The picture follows the device.** A speaker for speakers, a headphone for headphones and headsets, a microphone for microphones, on both panels.
-- **Starts with Windows** through a scheduled task, so the hotkey works after every boot.
 
 ## Requirements
 
@@ -72,7 +75,7 @@ You never have to open that file. Left-click the tray icon for a settings window
 
 The cycle order is **by device name, alphabetically** (`Headphone`, `Speaker`, `Speakers`...). That order is stable across reboots, which the raw Windows enumeration order is not.
 
-Filter names can be written either short (`Headphone`) or as the full name Windows reports (`Headphone (Realtek(R) Audio)`). Both match. A typical filter is a controller that shows up as an output device: `Exclude=Speakers`.
+Filter names can be written either short (`Headphone`) or as the full name Windows reports (`Headphone (Realtek(R) Audio)`). Both match. In the settings window you never type them: switching a device off adds its full name to `Exclude` for you. A typical filter is a controller that shows up as an output device: `Exclude=Speakers`.
 
 When two devices share a short name (two devices both called "Headset Microphone", for example), use the full name to target just one of them: `ExcludeInput=Headset Microphone (2- DualSense Wireless Controller)`.
 
@@ -83,6 +86,8 @@ Volume memory is kept in `state.ini`, one `level<TAB>endpoint id<TAB>device name
 - **Default device** is read and set through Core Audio: `IMMDeviceEnumerator` for enumeration, `IMMDevice.Activate` for `IAudioEndpointVolume` (volume), and `IPolicyConfig` for changing the default endpoint.
 - **Hotkey** is `RegisterHotKey` on a hidden window, registered with `MOD_NOREPEAT` so holding the key cannot queue a pile of switches. One press that arrives mid-switch is allowed through, so a quick double press toggles back; a spammed key cannot build a backlog.
 - **Overlay** is a `Form` overriding `CreateParams` to add `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, shown with `SW_SHOWNOACTIVATE`, drawn by hand with GDI+, animated by a timer, and hidden (not just transparent) when it is done, so it can never sit invisibly over the screen eating clicks.
+- **Mouse wheel** is read through a `WH_MOUSE_LL` low-level hook, installed only while the overlay is visible. The hook sees the notch before the focused window does; when the pointer is over the panel it is used for the volume and swallowed, so the app underneath does not scroll. The level is written to `state.ini` once the turning stops, the same way a drag saves on mouse up.
+- **Settings window** is drawn by hand on top of plain WinForms: rounded cards, a palette read from the Windows app theme (`AppsUseLightTheme`), and a `DwmSetWindowAttribute` call for the dark title bar. Device rows are rebuilt from the same enumeration the hotkey uses, and a timer compares the device set every 1.5 seconds so the list follows devices coming and going without losing the switches you set.
 - **State** is a plain text file, saved after every switch and every volume change.
 - **Devices are enumerated on every press**, never cached, and the cycle is sorted by name. If the device you are leaving has disappeared, the next press falls back to the first device in the cycle instead of failing, and a device that comes back is picked up with its remembered level.
 
@@ -100,13 +105,14 @@ Microphone levels are the one thing that depends on the driver. Windows only exp
 
 - **Fullscreen exclusive games.** No normal window can draw over a game that is running true exclusive fullscreen. The overlay works over borderless and windowed fullscreen, which is what most games including Rocket League use by default. If a game covers the overlay, set it to borderless windowed.
 - `IPolicyConfig` is undocumented, though stable since Windows 7 and used by essentially every audio switcher on Windows. If a future Windows release changes it, changing the default device would break while the rest keeps working.
-- Volume memory is keyed by device name. Renaming a device in Windows starts it fresh.
-- One hotkey per side. There is no per-device hotkey and no tray menu.
+- Volume memory is keyed on the endpoint id, so renaming a device keeps its level. Reinstalling a driver that creates a new endpoint does not.
+- One hotkey per side. There is no per-device hotkey; a device is reached by cycling, with the ones you switch off in Settings left out.
 - Microphone volume is only adjustable where the driver exposes an endpoint volume. Most do; some USB interfaces and virtual cables do not.
 - The overlay is drawn on the primary screen.
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
 
 
