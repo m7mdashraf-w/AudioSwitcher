@@ -18,7 +18,8 @@ Press one hotkey to move between your headset and your speakers, and a second on
 - **Never takes focus.** The overlay is a `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW` window. Clicking it does not activate it, so the foreground window never changes. That is what makes it safe to use inside a game.
 - **No console, no taskbar button, one instance.** It is a plain WinForms app, not a script host.
 - **Mouse wheel over the panel** moves the volume in small steps, 2% a notch, on the output and the input panel alike. The panel does not move and the number follows the wheel the same way it follows the drag. The notch is used by the panel, so the app underneath does not scroll.
-- **A tray icon and a real settings window.** Left-click the tray icon to open Settings: both hotkeys, the include and exclude filters for output and input, the overlay and how long it stays, and Start with Windows. Save applies everything immediately, with no file to edit and no restart.
+- **A tray icon and a real settings window.** Left-click the tray icon to open Settings: both hotkeys, the output and input devices, the overlay and how long it stays, and Start with Windows. It is laid out in sections with a switch for every setting, follows the Windows light or dark theme including the title bar, and Save applies everything immediately: no file to edit and no restart.
+- **Devices are a list, not a filter.** Every output and input device the app finds is listed with a switch; click anywhere on a row to take that device in or out of the cycle. No names to type and no syntax to learn. The list refreshes when devices come and go, and it keeps the switches you already set.
 - **Start with Windows is a real logon task.** Ticking the box registers the scheduled task, unticking it removes the task, and the box reads the task's actual state when the window opens, so a task deleted by hand shows as off.
 - **Names that tell two devices apart.** When two devices would look the same on screen ("Speaker" and "speakers"), the panel shows the hardware instead: "Realtek Audio", "DualSense Wireless Controller".
 - **The picture follows the device.** A speaker for speakers, a headphone for headphones and headsets, a microphone for microphones, on both panels.
@@ -54,7 +55,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 Everything lives in `AudioSwitcher.ini`, next to the exe. It is created with defaults on first run.
 
-You never have to open that file. Left-click the tray icon for a settings window that covers every option below and applies it the moment you save. The ini stays the on-disk store, and the window has two buttons for anyone who wants it: **Open the ini file** and **Reload from file**. A hand edit to the ini is picked up within a second, without a restart.
+You never have to open that file. Left-click the tray icon for a settings window that covers every option below and applies it the moment you save. Devices are chosen there with a switch each, and the window writes the include and exclude lists below for you. The ini stays the on-disk store, and the window has two buttons for anyone who wants it: **Open the ini file** and **Reload from file**. A hand edit to the ini is picked up within a second, without a restart.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -107,4 +108,5 @@ Microphone levels are the one thing that depends on the driver. Windows only exp
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
 

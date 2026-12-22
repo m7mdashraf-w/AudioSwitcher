@@ -1184,6 +1184,12 @@ namespace AudioSwitcher
             BackColor = SystemColors.Window;
         }
 
+        protected override void OnEnter(EventArgs e)
+        {
+            base.OnEnter(e);
+            Select(0, 0);   // no selected-text highlight on a read-only box
+        }
+
         public string Combination
         {
             get { return HotkeySpec.Format(modifiers, virtualKey); }
@@ -1237,22 +1243,247 @@ namespace AudioSwitcher
     // =====================================================================
     //  SETTINGS - everything the ini holds, in a window, applied on Save.
     // =====================================================================
+    // =====================================================================
+    //  SETTINGS - a real window: sections instead of a wall of fields, and
+    //  the devices the machine actually has, each with a switch of its own.
+    //  The look follows Windows' own app theme, so it sits next to the
+    //  overlay in the same world.
+    // =====================================================================
+
+    internal static class Theme
+    {
+        public static readonly bool Light;
+        public static readonly Color Background;
+        public static readonly Color Card;
+        public static readonly Color CardLine;
+        public static readonly Color Text;
+        public static readonly Color Muted;
+        public static readonly Color Field;
+        public static readonly Color Accent;
+        public static readonly Color AccentText;
+        public static readonly Color Hover;
+
+        static Theme()
+        {
+            Light = IsLightTheme();
+            if (Light)
+            {
+                Background = Color.FromArgb(246, 247, 249);
+                Card = Color.White;
+                CardLine = Color.FromArgb(225, 228, 233);
+                Text = Color.FromArgb(24, 26, 30);
+                Muted = Color.FromArgb(110, 117, 128);
+                Field = Color.FromArgb(240, 242, 245);
+                Accent = Color.FromArgb(24, 130, 205);
+                AccentText = Color.White;
+                Hover = Color.FromArgb(233, 236, 240);
+            }
+            else
+            {
+                Background = Color.FromArgb(15, 16, 19);
+                Card = Color.FromArgb(25, 27, 32);
+                CardLine = Color.FromArgb(41, 44, 51);
+                Text = Color.FromArgb(240, 242, 246);
+                Muted = Color.FromArgb(146, 152, 162);
+                Field = Color.FromArgb(33, 36, 42);
+                Accent = Color.FromArgb(88, 196, 250);
+                AccentText = Color.FromArgb(11, 17, 23);
+                Hover = Color.FromArgb(34, 37, 44);
+            }
+        }
+
+        public static Font Font(float size, bool bold)
+        {
+            return new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular);
+        }
+
+        private static bool IsLightTheme()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    object value = key == null ? null : key.GetValue("AppsUseLightTheme");
+                    if (value is int) return (int)value != 0;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static GraphicsPath Round(Rectangle bounds, int radius)
+        {
+            var path = new GraphicsPath();
+            int d = radius * 2;
+            path.AddArc(bounds.Left, bounds.Top, d, d, 180, 90);
+            path.AddArc(bounds.Right - d, bounds.Top, d, d, 270, 90);
+            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+            path.AddArc(bounds.Left, bounds.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    internal sealed class Card : Panel
+    {
+        public string Title = "";
+
+        public Card()
+        {
+            DoubleBuffered = true;
+            BackColor = Theme.Background;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var bounds = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath path = Theme.Round(bounds, 10))
+            using (var fill = new SolidBrush(Theme.Card))
+            using (var line = new Pen(Theme.CardLine))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(line, path);
+            }
+            if (Title.Length > 0)
+            {
+                using (Font font = Theme.Font(8.25f, true))
+                using (var brush = new SolidBrush(Theme.Muted))
+                {
+                    g.DrawString(Title.ToUpperInvariant(), font, brush, new PointF(18, 13));
+                }
+            }
+        }
+    }
+
+    // A switch, not a checkbox: the whole row is a hit target and the state is
+    // readable at a glance.
+    internal sealed class Switch : Control
+    {
+        private bool on;
+
+        public event EventHandler Toggled;
+
+        public Switch()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
+                     | ControlStyles.UserPaint | ControlStyles.UserMouse
+                     | ControlStyles.SupportsTransparentBackColor, true);
+            Size = new Size(44, 24);
+            Cursor = Cursors.Hand;
+            BackColor = Color.Transparent;
+        }
+
+        public bool Checked
+        {
+            get { return on; }
+            set
+            {
+                if (on == value) return;
+                on = value;
+                Invalidate();
+            }
+        }
+
+        protected override void OnClick(EventArgs e)
+        {
+            base.OnClick(e);
+            on = !on;
+            Invalidate();
+            if (Toggled != null) Toggled(this, EventArgs.Empty);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            return keyData == Keys.Space || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                OnClick(EventArgs.Empty);   // keyboard reaches the switch too
+                e.Handled = true;
+                return;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var track = new Rectangle(0, 1, Width - 1, Height - 3);
+            using (GraphicsPath path = Theme.Round(track, track.Height / 2))
+            using (var fill = new SolidBrush(on ? Theme.Accent : Theme.Field))
+            using (var line = new Pen(on ? Theme.Accent : Theme.CardLine))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(line, path);
+            }
+            int knob = track.Height - 6;
+            int x = on ? track.Right - knob - 3 : track.Left + 3;
+            using (var brush = new SolidBrush(on ? Theme.AccentText : Theme.Muted))
+            {
+                g.FillEllipse(brush, x, track.Top + 3, knob, knob);
+            }
+        }
+    }
+
+    internal sealed class FlatButton : Button
+    {
+        public bool Primary;
+
+        public FlatButton()
+        {
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+            Cursor = Cursors.Hand;
+            Font = Theme.Font(9.5f, true);
+            BackColor = Theme.Background;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var bounds = new Rectangle(0, 0, Width - 1, Height - 1);
+            Color back = Primary ? Theme.Accent : Theme.Field;
+            Color fore = Primary ? Theme.AccentText : Theme.Text;
+            if (ClientRectangle.Contains(PointToClient(Cursor.Position)) && !Primary) back = Theme.Hover;
+            using (GraphicsPath path = Theme.Round(bounds, 8))
+            using (var fill = new SolidBrush(back))
+            {
+                g.FillPath(fill, path);
+            }
+            TextRenderer.DrawText(g, Text, Font, bounds, fore,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+    }
+
     internal sealed class SettingsForm : Form
     {
         private readonly App app;
 
         private readonly HotkeyBox outputKey = new HotkeyBox();
         private readonly HotkeyBox inputKey = new HotkeyBox();
-        private readonly CheckBox inputEnabled = new CheckBox();
-        private readonly TextBox devices = new TextBox();
-        private readonly TextBox exclude = new TextBox();
-        private readonly TextBox devicesInput = new TextBox();
-        private readonly TextBox excludeInput = new TextBox();
-        private readonly TextBox detected = new TextBox();
-        private readonly CheckBox showOverlay = new CheckBox();
+        private readonly Switch inputEnabled = new Switch();
+        private readonly Switch showOverlay = new Switch();
         private readonly NumericUpDown holdMs = new NumericUpDown();
-        private readonly CheckBox startWithWindows = new CheckBox();
+        private readonly Switch startWithWindows = new Switch();
         private readonly Label taskState = new Label();
+        private readonly Panel outputList = new Panel();
+        private readonly Panel inputList = new Panel();
+        private readonly System.Windows.Forms.Timer refresh = new System.Windows.Forms.Timer();
+
+        // id -> "appears in the cycle", kept across list rebuilds so a device
+        // coming or going never loses what the person already chose.
+        private readonly Dictionary<string, bool> outputOn = new Dictionary<string, bool>();
+        private readonly Dictionary<string, bool> inputOn = new Dictionary<string, bool>();
+        private string deviceSignature = "";
 
         private bool loading;
 
@@ -1262,146 +1493,190 @@ namespace AudioSwitcher
             SuspendLayout();
 
             Text = "AudioSwitcher settings";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(580, 660);
-            Font = new Font("Segoe UI", 9f);
+            ClientSize = new Size(760, 872);
+            BackColor = Theme.Background;
+            ForeColor = Theme.Text;
+            Font = Theme.Font(9.5f, false);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-            var hotkeys = new GroupBox();
-            hotkeys.Text = "Hotkeys";
-            hotkeys.Bounds = new Rectangle(12, 12, 556, 126);
-            Controls.Add(hotkeys);
+            BuildHeader();
 
-            AddLabel(hotkeys, "Switch the output device:", 14, 28);
-            outputKey.Bounds = new Rectangle(190, 25, 170, 24);
+            Card hotkeys = NewCard("Hotkeys", 84, 140);
+            AddText(hotkeys, "Switch output", 20, 50, 200, Theme.Text, 10f, false);
+            StyleHotkey(outputKey, new Rectangle(250, 44, 190, 30));
             hotkeys.Controls.Add(outputKey);
 
-            AddLabel(hotkeys, "Switch the input device:", 14, 60);
-            inputKey.Bounds = new Rectangle(190, 57, 170, 24);
-            hotkeys.Controls.Add(inputKey);
-
-            inputEnabled.Text = "Enabled";
-            inputEnabled.Bounds = new Rectangle(374, 58, 90, 22);
-            inputEnabled.CheckedChanged += delegate { UpdateInputState(); };
+            AddText(hotkeys, "Switch input", 20, 94, 200, Theme.Text, 10f, false);
+            inputEnabled.Location = new Point(250, 91);
+            inputEnabled.Toggled += delegate { UpdateInputState(); };
             hotkeys.Controls.Add(inputEnabled);
+            StyleHotkey(inputKey, new Rectangle(310, 88, 190, 30));
+            hotkeys.Controls.Add(inputKey);
+            AddText(hotkeys, "Click a box and press the keys: Ctrl, Alt, Shift or Win plus a letter, digit or F1-F24. Backspace clears a box.",
+                20, 116, 660, Theme.Muted, 8.5f, false);
 
-            Label hint = AddLabel(hotkeys, "Click a box, then press the combination. A modifier (Ctrl, Alt, Shift, Win) is required. Backspace clears a box.", 14, 92);
-            hint.AutoSize = false;
-            hint.Bounds = new Rectangle(14, 90, 520, 26);
-            hint.ForeColor = SystemColors.GrayText;
+            Card outputs = NewCard("Output devices", 232, 190);
+            AddText(outputs, "Switch a device off to keep it out of the cycle. Everything on a new machine starts switched on.",
+                20, 36, 660, Theme.Muted, 8.5f, false);
+            StyleList(outputList, new Rectangle(12, 60, 688, 118));
+            outputs.Controls.Add(outputList);
 
-            var deviceGroup = new GroupBox();
-            deviceGroup.Text = "Devices";
-            deviceGroup.Bounds = new Rectangle(12, 148, 556, 302);
-            Controls.Add(deviceGroup);
+            Card inputs = NewCard("Input devices", 430, 190);
+            AddText(inputs, "The microphone side. A device switched off here never becomes the default microphone.",
+                20, 36, 660, Theme.Muted, 8.5f, false);
+            StyleList(inputList, new Rectangle(12, 60, 688, 118));
+            inputs.Controls.Add(inputList);
 
-            AddLabel(deviceGroup, "Only these output devices (comma separated, empty means all):", 14, 24);
-            devices.Bounds = new Rectangle(14, 44, 520, 24);
-            deviceGroup.Controls.Add(devices);
-
-            AddLabel(deviceGroup, "Never use these output devices:", 14, 76);
-            exclude.Bounds = new Rectangle(14, 96, 520, 24);
-            deviceGroup.Controls.Add(exclude);
-
-            AddLabel(deviceGroup, "Only these input devices:", 14, 128);
-            devicesInput.Bounds = new Rectangle(14, 148, 520, 24);
-            deviceGroup.Controls.Add(devicesInput);
-
-            AddLabel(deviceGroup, "Never use these input devices:", 14, 180);
-            excludeInput.Bounds = new Rectangle(14, 200, 520, 24);
-            deviceGroup.Controls.Add(excludeInput);
-
-            AddLabel(deviceGroup, "Devices Windows reports right now (for reference):", 14, 230);
-            detected.Bounds = new Rectangle(14, 250, 520, 40);
-            detected.Multiline = true;
-            detected.ReadOnly = true;
-            detected.ScrollBars = ScrollBars.Vertical;
-            detected.BackColor = SystemColors.Window;
-            deviceGroup.Controls.Add(detected);
-
-            var overlayGroup = new GroupBox();
-            overlayGroup.Text = "Overlay";
-            overlayGroup.Bounds = new Rectangle(12, 460, 556, 76);
-            Controls.Add(overlayGroup);
-
-            showOverlay.Text = "Show the overlay when switching";
-            showOverlay.Bounds = new Rectangle(14, 28, 250, 22);
-            overlayGroup.Controls.Add(showOverlay);
-
-            AddLabel(overlayGroup, "Stays up for", 290, 30);
-            holdMs.Bounds = new Rectangle(374, 27, 80, 24);
+            Card overlayCard = NewCard("Overlay", 628, 84);
+            AddText(overlayCard, "Show the overlay when switching", 20, 44, 320, Theme.Text, 10f, false);
+            showOverlay.Location = new Point(360, 40);
+            overlayCard.Controls.Add(showOverlay);
+            AddText(overlayCard, "Stays up for", 430, 44, 90, Theme.Text, 10f, false);
+            holdMs.Bounds = new Rectangle(520, 38, 70, 28);
             holdMs.Minimum = 200;
             holdMs.Maximum = 15000;
             holdMs.Increment = 100;
-            overlayGroup.Controls.Add(holdMs);
-            AddLabel(overlayGroup, "ms", 462, 30);
+            holdMs.BorderStyle = BorderStyle.None;
+            holdMs.BackColor = Theme.Field;
+            holdMs.ForeColor = Theme.Text;
+            holdMs.Font = Theme.Font(10f, false);
+            overlayCard.Controls.Add(holdMs);
+            AddText(overlayCard, "ms", 596, 44, 40, Theme.Muted, 9f, false);
 
-            var windowsGroup = new GroupBox();
-            windowsGroup.Text = "Windows";
-            windowsGroup.Bounds = new Rectangle(12, 546, 556, 60);
-            Controls.Add(windowsGroup);
+            Card windowsCard = NewCard("Windows", 720, 84);
+            AddText(windowsCard, "Start with Windows", 20, 44, 200, Theme.Text, 10f, false);
+            startWithWindows.Location = new Point(220, 40);
+            windowsCard.Controls.Add(startWithWindows);
+            taskState.AutoSize = false;
+            taskState.Bounds = new Rectangle(280, 46, 410, 22);
+            taskState.ForeColor = Theme.Muted;
+            taskState.Font = Theme.Font(9f, false);
+            windowsCard.Controls.Add(taskState);
 
-            startWithWindows.Text = "Start with Windows";
-            startWithWindows.Bounds = new Rectangle(14, 26, 150, 22);
-            windowsGroup.Controls.Add(startWithWindows);
-
-            taskState.Bounds = new Rectangle(180, 28, 360, 20);
-            taskState.ForeColor = SystemColors.GrayText;
-            windowsGroup.Controls.Add(taskState);
-
-            var save = new Button();
-            save.Text = "Save and apply";
-            save.Bounds = new Rectangle(300, 616, 130, 32);
-            save.Click += SaveClicked;
-            Controls.Add(save);
-
-            var cancel = new Button();
-            cancel.Text = "Cancel";
-            cancel.Bounds = new Rectangle(442, 616, 90, 32);
-            cancel.Click += delegate { Close(); };
-            Controls.Add(cancel);
-
-            var openIni = new Button();
+            var openIni = new FlatButton();
             openIni.Text = "Open the ini file";
-            openIni.Bounds = new Rectangle(12, 616, 130, 32);
+            openIni.Bounds = new Rectangle(24, 818, 150, 36);
             openIni.Click += delegate { app.OpenConfigFile(); };
             Controls.Add(openIni);
 
-            var reload = new Button();
+            var reload = new FlatButton();
             reload.Text = "Reload from file";
-            reload.Bounds = new Rectangle(152, 616, 130, 32);
+            reload.Bounds = new Rectangle(184, 818, 150, 36);
             reload.Click += delegate { app.ReloadConfig(); LoadFromConfig(); };
             Controls.Add(reload);
 
+            var save = new FlatButton();
+            save.Primary = true;
+            save.Text = "Save and apply";
+            save.Bounds = new Rectangle(594, 818, 142, 36);
+            save.Click += SaveClicked;
+            Controls.Add(save);
+
+            var cancel = new FlatButton();
+            cancel.Text = "Cancel";
+            cancel.Bounds = new Rectangle(494, 818, 88, 36);
+            cancel.Click += delegate { Close(); };
+            Controls.Add(cancel);
+
             AcceptButton = save;
             CancelButton = cancel;
+
+            refresh.Interval = 1500;
+            refresh.Tick += delegate { RefreshDevices(false); };
 
             ResumeLayout(false);
             PerformLayout();
         }
 
-        private static Label AddLabel(Control parent, string text, int x, int y)
+        private void BuildHeader()
+        {
+            var icon = new PictureBox();
+            icon.Bounds = new Rectangle(24, 20, 34, 34);
+            icon.SizeMode = PictureBoxSizeMode.Zoom;
+            try { icon.Image = Icon.ExtractAssociatedIcon(Application.ExecutablePath).ToBitmap(); } catch { }
+            Controls.Add(icon);
+
+            AddText(this, "AudioSwitcher", 68, 16, 400, Theme.Text, 15f, true);
+            AddText(this, "Settings", 68, 42, 400, Theme.Muted, 9.5f, false);
+        }
+
+        private Card NewCard(string title, int top, int height)
+        {
+            var card = new Card();
+            card.Title = title;
+            card.Bounds = new Rectangle(24, top, 712, height);
+            Controls.Add(card);
+            return card;
+        }
+
+        private static Label AddText(Control parent, string text, int x, int y, int width, Color color, float size, bool bold)
         {
             var label = new Label();
             label.Text = text;
-            label.AutoSize = true;
-            label.Location = new Point(x, y);
+            label.AutoSize = false;
+            label.Bounds = new Rectangle(x, y, width, 22);
+            label.ForeColor = color;
+            label.Font = Theme.Font(size, bold);
+            label.BackColor = parent is Card ? Theme.Card : Theme.Background;
             parent.Controls.Add(label);
             return label;
+        }
+
+        private static void StyleHotkey(HotkeyBox box, Rectangle bounds)
+        {
+            box.Bounds = bounds;
+            box.BorderStyle = BorderStyle.None;
+            box.BackColor = Theme.Field;
+            box.ForeColor = Theme.Text;
+            box.Font = Theme.Font(10.5f, false);
+            box.TextAlign = HorizontalAlignment.Center;
+        }
+
+        private static void StyleList(Panel list, Rectangle bounds)
+        {
+            list.Bounds = bounds;
+            list.AutoScroll = true;
+            list.BackColor = Theme.Card;
+        }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (Theme.Light) return;
+            try
+            {
+                // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE on Windows 10 and 11: the
+                // title bar follows the window instead of fighting it.
+                int on = 1;
+                DwmSetWindowAttribute(Handle, 20, ref on, sizeof(int));
+            }
+            catch { }
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
             LoadFromConfig();
+            refresh.Start();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            refresh.Stop();
+            base.OnFormClosed(e);
         }
 
         private void UpdateInputState()
         {
             inputKey.Enabled = inputEnabled.Checked;
+            inputKey.BackColor = inputEnabled.Checked ? Theme.Field : Theme.Card;
+            inputKey.ForeColor = inputEnabled.Checked ? Theme.Text : Theme.Muted;
         }
 
         private void LoadFromConfig()
@@ -1412,53 +1687,138 @@ namespace AudioSwitcher
                 outputKey.Combination = Config.Hotkey;
                 inputEnabled.Checked = !string.IsNullOrEmpty(Config.HotkeyInput);
                 inputKey.Combination = Config.HotkeyInput;
-                devices.Text = string.Join(", ", Config.Devices.ToArray());
-                exclude.Text = string.Join(", ", Config.Exclude.ToArray());
-                devicesInput.Text = string.Join(", ", Config.DevicesInput.ToArray());
-                excludeInput.Text = string.Join(", ", Config.ExcludeInput.ToArray());
                 showOverlay.Checked = Config.ShowOverlay;
+
                 int hold = Config.HoldMs;
                 if (hold < holdMs.Minimum) hold = (int)holdMs.Minimum;
                 if (hold > holdMs.Maximum) hold = (int)holdMs.Maximum;
                 holdMs.Value = hold;
 
-                // The checkbox follows the real scheduled task, so removing the
-                // task by hand shows up here as off.
+                // The switch follows the real scheduled task, so a task removed
+                // by hand shows up here as off.
                 bool registered = Startup.IsEnabled();
                 startWithWindows.Checked = registered;
                 taskState.Text = registered
                     ? "Logon task 'AudioSwitcher' is registered."
                     : "No logon task is registered.";
 
-                detected.Text = DescribeDevices();
+                outputOn.Clear();
+                inputOn.Clear();
+                deviceSignature = "";
+                RefreshDevices(true);
             }
             finally
             {
                 loading = false;
                 UpdateInputState();
+                // once more after the layout settles, so the box matches the switch
+                BeginInvoke((MethodInvoker)delegate { UpdateInputState(); });
             }
         }
 
-        private static string DescribeDevices()
+        private void RefreshDevices(bool force)
         {
-            var sb = new StringBuilder();
-            sb.Append("OUTPUT: ");
-            sb.Append(Join(Audio.Devices(EDataFlow.Render)));
-            sb.Append("   INPUT: ");
-            sb.Append(Join(Audio.Devices(EDataFlow.Capture)));
-            return sb.ToString();
+            List<AudioDevice> outputs = Audio.Devices(EDataFlow.Render);
+            List<AudioDevice> inputs = Audio.Devices(EDataFlow.Capture);
+
+            var signature = new StringBuilder();
+            foreach (AudioDevice device in outputs) signature.Append("o").Append(device.Id).Append(device.Name).Append('|');
+            foreach (AudioDevice device in inputs) signature.Append("i").Append(device.Id).Append(device.Name).Append('|');
+            if (!force && signature.ToString() == deviceSignature) return;
+            deviceSignature = signature.ToString();
+
+            Fill(outputList, outputs, outputOn, Config.Devices, Config.Exclude);
+            Fill(inputList, inputs, inputOn, Config.DevicesInput, Config.ExcludeInput);
         }
 
-        private static string Join(List<AudioDevice> devices)
+        private void Fill(Panel list, List<AudioDevice> devices, Dictionary<string, bool> states, List<string> include, List<string> exclude)
         {
-            var names = new List<string>();
+            list.SuspendLayout();
+            list.Controls.Clear();
+            int index = 0;
+            if (devices.Count == 0)
+            {
+                AddText(list, "No devices found.", 8, 8, 400, Theme.Muted, 9f, false);
+            }
             foreach (AudioDevice device in devices)
             {
-                names.Add(string.Equals(device.ShortName, device.Name, StringComparison.OrdinalIgnoreCase)
-                    ? device.ShortName
-                    : device.ShortName + " (" + device.Name + ")");
+                bool on;
+                if (states.TryGetValue(device.Id, out on))
+                {
+                    // keep what the person chose while the list refreshes
+                }
+                else
+                {
+                    on = Wanted(device, include, exclude);
+                    states[device.Id] = on;
+                }
+                list.Controls.Add(Row(device, on, states, index));
+                index++;
             }
-            return names.Count == 0 ? "none" : string.Join("; ", names.ToArray());
+            list.ResumeLayout();
+        }
+
+        // A device is in the cycle unless it is named in the exclude list, or an
+        // include list exists and does not name it.
+        private static bool Wanted(AudioDevice device, List<string> include, List<string> exclude)
+        {
+            foreach (string name in exclude)
+            {
+                if (device.Matches(name)) return false;
+            }
+            if (include.Count == 0) return true;
+            foreach (string name in include)
+            {
+                if (device.Matches(name)) return true;
+            }
+            return false;
+        }
+
+        private Control Row(AudioDevice device, bool on, Dictionary<string, bool> states, int index)
+        {
+            var row = new Panel();
+            row.Bounds = new Rectangle(0, index * 44, 656, 42);
+            row.BackColor = Theme.Card;
+
+            string subtitle = device.AdapterName;
+            if (subtitle.Length == 0) subtitle = device.Name;
+            if (string.Equals(subtitle, device.ShortName, StringComparison.OrdinalIgnoreCase)) subtitle = device.Name;
+
+            var title = new Label();
+            title.Text = device.ShortName;
+            title.AutoSize = false;
+            title.Bounds = new Rectangle(8, 3, 520, 20);
+            title.ForeColor = Theme.Text;
+            title.Font = Theme.Font(10f, false);
+            title.BackColor = Theme.Card;
+            row.Controls.Add(title);
+
+            var sub = new Label();
+            sub.Text = subtitle;
+            sub.AutoSize = false;
+            sub.Bounds = new Rectangle(8, 22, 520, 18);
+            sub.ForeColor = Theme.Muted;
+            sub.Font = Theme.Font(8.25f, false);
+            sub.BackColor = Theme.Card;
+            row.Controls.Add(sub);
+
+            var toggle = new Switch();
+            toggle.Bounds = new Rectangle(600, 9, 44, 24);
+            toggle.BackColor = Theme.Card;
+            toggle.Checked = on;
+            toggle.Toggled += delegate { states[device.Id] = toggle.Checked; };
+            row.Controls.Add(toggle);
+
+            // The row is the hit target, not just the switch.
+            EventHandler flip = delegate { toggle.Checked = !toggle.Checked; states[device.Id] = toggle.Checked; };
+            row.MouseEnter += delegate { row.BackColor = Theme.Hover; title.BackColor = Theme.Hover; sub.BackColor = Theme.Hover; toggle.BackColor = Theme.Hover; };
+            row.MouseLeave += delegate { row.BackColor = Theme.Card; title.BackColor = Theme.Card; sub.BackColor = Theme.Card; toggle.BackColor = Theme.Card; };
+            row.Cursor = Cursors.Hand;
+            row.Click += flip;
+            title.Click += flip;
+            sub.Click += flip;
+
+            return row;
         }
 
         private void SaveClicked(object sender, EventArgs e)
@@ -1511,12 +1871,16 @@ namespace AudioSwitcher
 
             Config.Hotkey = output;
             Config.HotkeyInput = input;
-            Config.Devices = SplitList(devices.Text);
-            Config.Exclude = SplitList(exclude.Text);
-            Config.DevicesInput = SplitList(devicesInput.Text);
-            Config.ExcludeInput = SplitList(excludeInput.Text);
             Config.ShowOverlay = showOverlay.Checked;
             Config.HoldMs = (int)holdMs.Value;
+
+            // The lists replace the typed filters: a device that is switched off
+            // goes into the exclude list, and anything excluded that is not in
+            // front of us right now is kept.
+            Config.Devices = new List<string>();
+            Config.DevicesInput = new List<string>();
+            Config.Exclude = Excluded(EDataFlow.Render, outputOn, Config.Exclude);
+            Config.ExcludeInput = Excluded(EDataFlow.Capture, inputOn, Config.ExcludeInput);
 
             string problem = app.ApplySettings();
             if (problem.Length > 0)
@@ -1527,16 +1891,27 @@ namespace AudioSwitcher
             Close();
         }
 
-        private static List<string> SplitList(string value)
+        private static List<string> Excluded(EDataFlow flow, Dictionary<string, bool> states, List<string> previous)
         {
-            var list = new List<string>();
-            if (value == null) return list;
-            foreach (string part in value.Split(','))
+            var result = new List<string>();
+            var present = new List<AudioDevice>();
+            foreach (AudioDevice device in Audio.Devices(flow))
             {
-                string name = part.Trim();
-                if (name.Length > 0) list.Add(name);
+                present.Add(device);
+                bool on;
+                if (states.TryGetValue(device.Id, out on) && !on) result.Add(device.Name);
             }
-            return list;
+            // Keep exclusions for devices that are not plugged in right now.
+            foreach (string name in previous)
+            {
+                bool known = false;
+                foreach (AudioDevice device in present)
+                {
+                    if (device.Matches(name)) { known = true; break; }
+                }
+                if (!known && !result.Contains(name)) result.Add(name);
+            }
+            return result;
         }
     }
 

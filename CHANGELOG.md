@@ -24,3 +24,4 @@ First release.
 - Runs at logon through a scheduled task; one instance only.
 - Config in `AudioSwitcher.ini`, volume memory in `state.ini`, both plain text.
 
+
