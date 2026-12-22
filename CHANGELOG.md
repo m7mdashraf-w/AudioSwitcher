@@ -23,3 +23,4 @@ First release.
   never adds a taskbar button, and is fully gone after the fade.
 - Runs at logon through a scheduled task; one instance only.
 - Config in `AudioSwitcher.ini`, volume memory in `state.ini`, both plain text.
+

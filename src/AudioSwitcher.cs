@@ -8,11 +8,13 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
+using System.Media;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -331,6 +333,24 @@ namespace AudioSwitcher
             }
         }
 
+        // Windows names an endpoint "Device (Adapter)". When two endpoints share
+        // the device part (Speaker and speakers, say), the adapter is the only
+        // thing on screen that tells them apart, so that is what the panel shows.
+        public string AdapterName
+        {
+            get
+            {
+                int open = Name.IndexOf('(');
+                int close = Name.LastIndexOf(')');
+                if (open < 0 || close <= open) return "";
+                string inside = Name.Substring(open + 1, close - open - 1);
+                inside = inside.Replace("(R)", "").Replace("(TM)", "").Replace("\u00ae", "").Replace("\u2122", "");
+                // Windows numbers duplicates as "2- DualSense ...": drop that prefix.
+                inside = System.Text.RegularExpressions.Regex.Replace(inside.Trim(), @"^\d+\s*-\s*", "");
+                return string.Join(" ", inside.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries));
+            }
+        }
+
         // A config entry matches either the full name or the short one.
         public bool Matches(string wanted)
         {
@@ -504,6 +524,38 @@ namespace AudioSwitcher
         private const int NameLeft = 70, NameRight = 400, NameTop = 8, NameBottom = 46;
         private const int BarLeft = 76, BarRight = 376, BarTop = 62, BarBottom = 88;
 
+        // Wheel over the panel changes the volume. The panel never takes focus, so
+        // Windows sends the wheel to whichever app is focused; a low-level mouse
+        // hook sees it first and swallows the notch that the panel used, so the app
+        // underneath does not scroll while the volume moves.
+        private const int WhMouseLl = 14;
+        private const int WmMouseWheel = 0x020A;
+        private const int WheelStep = 2;
+
+        private delegate IntPtr LowLevelMouseProc(int code, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MouseHookPoint { public int X; public int Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MouseHookData
+        {
+            public MouseHookPoint Point;
+            public uint MouseData;
+            public uint Flags;
+            public uint Time;
+            public IntPtr ExtraInfo;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc procedure, IntPtr module, uint threadId);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hook);
+        [DllImport("user32.dll")]
+        private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr GetModuleHandle(string name);
+
         private enum Phase { Idle, FadeIn, Hold, FadeOut }
 
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -511,12 +563,19 @@ namespace AudioSwitcher
         private int holdLeft;
         private bool dragging;
         private bool hovered;
+        private IntPtr mouseHook = IntPtr.Zero;
+        private LowLevelMouseProc mouseHookProc;   // the OS holds a raw pointer: keep it alive
+        private int wheelPersist;
+        private bool wheelDirty;
+
+        public enum GlyphKind { Speaker, Headphone, Microphone }
 
         public string DeviceName = "";
         public string DetailText = "";
         public int Level = -1;
         public bool IsError;
         public bool IsInput;
+        private GlyphKind glyph = GlyphKind.Speaker;
 
         public event Action NameClicked;
         public event Action<int, bool> VolumeChanged;
@@ -571,13 +630,14 @@ namespace AudioSwitcher
             return path;
         }
 
-        public void ShowPanel(string device, string detail, int level, int holdMs, bool error, bool isInput)
+        public void ShowPanel(string device, string detail, int level, int holdMs, bool error, bool isInput, string fullName)
         {
             DeviceName = device;
             DetailText = detail;
             Level = level;
             IsError = error;
             IsInput = isInput;
+            glyph = GlyphFor(string.IsNullOrEmpty(fullName) ? device : fullName, isInput);
             holdLeft = holdMs;
 
             Invalidate();
@@ -591,8 +651,56 @@ namespace AudioSwitcher
             Update();
             Application.DoEvents();
 
+            InstallWheelHook();
             phase = Phase.FadeIn;
             timer.Start();
+        }
+
+        private void InstallWheelHook()
+        {
+            if (mouseHook != IntPtr.Zero) return;
+            if (mouseHookProc == null) mouseHookProc = OnMouseHook;
+            mouseHook = SetWindowsHookEx(WhMouseLl, mouseHookProc, GetModuleHandle(null), 0);
+        }
+
+        private void RemoveWheelHook()
+        {
+            if (mouseHook == IntPtr.Zero) return;
+            UnhookWindowsHookEx(mouseHook);
+            mouseHook = IntPtr.Zero;
+        }
+
+        private IntPtr OnMouseHook(int code, IntPtr wParam, IntPtr lParam)
+        {
+            if (code >= 0 && wParam == (IntPtr)WmMouseWheel && Visible && phase != Phase.Idle && !IsError)
+            {
+                MouseHookData data = (MouseHookData)Marshal.PtrToStructure(lParam, typeof(MouseHookData));
+                if (Bounds.Contains(new Point(data.Point.X, data.Point.Y)))
+                {
+                    int delta = (short)((data.MouseData >> 16) & 0xFFFF);
+                    if (delta != 0)
+                    {
+                        int notches = Math.Max(1, Math.Abs(delta) / 120);
+                        int start = Level < 0 ? 0 : Level;
+                        int level = start + (delta > 0 ? 1 : -1) * notches * WheelStep;
+                        level = Math.Max(0, Math.Min(100, level));
+                        if (level != Level)
+                        {
+                            Level = level;
+                            holdLeft = 900;
+                            if (phase == Phase.FadeOut) phase = Phase.Hold;
+                            wheelDirty = true;
+                            wheelPersist = 400;
+                            App.Log("Wheel over the panel: " + level + "%");
+                            Invalidate();
+                            Update();
+                            if (VolumeChanged != null) VolumeChanged(level, false);
+                        }
+                    }
+                    return (IntPtr)1;   // the notch was ours: do not pass it on
+                }
+            }
+            return CallNextHookEx(mouseHook, code, wParam, lParam);
         }
 
         public void UpdateContent(string detail, int level)
@@ -607,6 +715,18 @@ namespace AudioSwitcher
         {
             Point cursor = Cursor.Position;
             hovered = Bounds.Contains(cursor);
+
+            // A wheel turn changes the level immediately but writes the state file
+            // once the turning stops, the same way the drag does on mouse up.
+            if (wheelDirty)
+            {
+                wheelPersist -= timer.Interval;
+                if (wheelPersist <= 0)
+                {
+                    wheelDirty = false;
+                    if (VolumeChanged != null) VolumeChanged(Level, true);
+                }
+            }
 
             if (hovered || dragging)
             {
@@ -633,10 +753,23 @@ namespace AudioSwitcher
                     {
                         timer.Stop();
                         phase = Phase.Idle;
+                        RemoveWheelHook();
                         Hide();          // fully gone: not visible, not clickable
                     }
                     break;
             }
+        }
+
+        // The picture follows what the device is: headphones and headsets get a
+        // headphone, microphones get a microphone, everything else a speaker.
+        private static GlyphKind GlyphFor(string name, bool isInput)
+        {
+            string n = (name ?? "").ToLowerInvariant();
+            if (n.Contains("headphone") || n.Contains("headset") || n.Contains("earphone")
+                || n.Contains("earbud") || n.Contains("airpod") || n.Contains("head-mounted"))
+                return GlyphKind.Headphone;
+            if (isInput) return GlyphKind.Microphone;
+            return GlyphKind.Speaker;
         }
 
         private static int LevelFromX(int x)
@@ -717,7 +850,7 @@ namespace AudioSwitcher
                 iconPen.StartCap = LineCap.Round;
                 iconPen.EndCap = LineCap.Round;
 
-                if (IsInput)
+                if (glyph == GlyphKind.Microphone)
                 {
                     // a microphone: capsule, cradle, stem
                     g.DrawArc(iconPen, 31, 33, 14, 22, 0, 180);
@@ -726,6 +859,16 @@ namespace AudioSwitcher
                     g.DrawArc(iconPen, 26, 40, 24, 18, 0, 180);
                     g.DrawLine(iconPen, 38, 58, 38, 64);
                     g.DrawLine(iconPen, 31, 64, 45, 64);
+                }
+                else if (glyph == GlyphKind.Headphone)
+                {
+                    // a headphone: a band over the top, two ear cups
+                    g.DrawArc(iconPen, 26, 29, 24, 28, 180, 180);
+                    using (var cup = new SolidBrush(accent))
+                    {
+                        g.FillRectangle(cup, 23, 42, 8, 15);
+                        g.FillRectangle(cup, 45, 42, 8, 15);
+                    }
                 }
                 else
                 {
@@ -741,7 +884,7 @@ namespace AudioSwitcher
 
             // While the bar is being dragged the number follows the pointer, not
             // the value Core Audio reports, so it never lags behind the finger.
-            string detail = dragging
+            string detail = (dragging || wheelDirty)
                 ? string.Format(CultureInfo.InvariantCulture, "{0}  -  Volume {1}%",
                     IsInput ? "Default input" : "Default output", Level)
                 : DetailText;
@@ -759,8 +902,7 @@ namespace AudioSwitcher
             }
 
             if (Level >= 0)
-            {
-                using (var track = new SolidBrush(Color.FromArgb(44, 255, 255, 255)))
+            {                using (var track = new SolidBrush(Color.FromArgb(44, 255, 255, 255)))
                     g.FillRectangle(track, BarLeft, 72, BarRight - BarLeft, 4);
 
                 int percent = Math.Min(100, Math.Max(0, Level));
@@ -768,6 +910,12 @@ namespace AudioSwitcher
                 using (var fill = new SolidBrush(accent))
                     g.FillRectangle(fill, BarLeft, 72, width, 4);
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) RemoveWheelHook();
+            base.Dispose(disposing);
         }
     }
 
@@ -880,6 +1028,516 @@ namespace AudioSwitcher
             }
             return false;
         }
+
+        // The name this program uses for a key, in the same spelling TryParse reads.
+        public static string KeyName(int virtualKey)
+        {
+            if (virtualKey >= 0x70 && virtualKey <= 0x87)
+                return "F" + (virtualKey - 0x70 + 1).ToString(CultureInfo.InvariantCulture);
+            if ((virtualKey >= 'A' && virtualKey <= 'Z') || (virtualKey >= '0' && virtualKey <= '9'))
+                return ((char)virtualKey).ToString();
+            switch (virtualKey)
+            {
+                case 0x20: return "Space";
+                case 0x09: return "Tab";
+                case 0x2D: return "Insert";
+                case 0x2E: return "Delete";
+                case 0x24: return "Home";
+                case 0x23: return "End";
+                case 0x21: return "PageUp";
+                case 0x22: return "PageDown";
+            }
+            return null;
+        }
+
+        public static string Format(int modifiers, int virtualKey)
+        {
+            if (virtualKey == 0) return "";
+            var sb = new StringBuilder();
+            if ((modifiers & 0x0002) != 0) sb.Append("Ctrl+");
+            if ((modifiers & 0x0001) != 0) sb.Append("Alt+");
+            if ((modifiers & 0x0004) != 0) sb.Append("Shift+");
+            if ((modifiers & 0x0008) != 0) sb.Append("Win+");
+            sb.Append(KeyName(virtualKey));
+            return sb.ToString();
+        }
+    }
+
+    // =====================================================================
+    //  STARTUP - the logon scheduled task itself, not a flag in a file.
+    //  Reading asks Windows; toggling registers or removes the real task, so
+    //  the checkbox cannot drift away from what Task Scheduler holds.
+    // =====================================================================
+    internal static class Startup
+    {
+        public const string TaskName = "AudioSwitcher";
+
+        public static bool IsEnabled()
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo("schtasks.exe", "/Query /TN \"" + TaskName + "\"");
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    p.StandardOutput.ReadToEnd();
+                    p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(10000)) return false;
+                    return p.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static bool Set(bool enabled, out string error)
+        {
+            error = "";
+            string script = Path.Combine(Path.GetTempPath(), "audioswitcher-task.ps1");
+            try
+            {
+                File.WriteAllText(script, enabled ? EnableScript() : DisableScript(), Encoding.UTF8);
+                ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
+                    "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\"");
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    string outText = p.StandardOutput.ReadToEnd();
+                    string errText = p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(30000))
+                    {
+                        error = "The task change did not finish.";
+                        return false;
+                    }
+                    if (p.ExitCode != 0)
+                    {
+                        string detail = (errText + " " + outText).Trim();
+                        if (detail.Length > 400) detail = detail.Substring(0, 400);
+                        error = detail.Length == 0 ? "Windows refused the change." : detail;
+                        return false;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                try { File.Delete(script); } catch { }
+            }
+
+            // Report what Windows says now, not what we asked for.
+            if (IsEnabled() != enabled)
+            {
+                error = enabled ? "The task was not created." : "The task is still registered.";
+                return false;
+            }
+            return true;
+        }
+
+        private static string EnableScript()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("$ErrorActionPreference = 'Stop'");
+            sb.AppendLine("$exe = '" + Application.ExecutablePath.Replace("'", "''") + "'");
+            sb.AppendLine("$root = '" + Config.AppFolder.Replace("'", "''") + "'");
+            sb.AppendLine("$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name");
+            sb.AppendLine("$action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory $root");
+            sb.AppendLine("$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user");
+            sb.AppendLine("$trigger.Delay = 'PT8S'");
+            sb.AppendLine("$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable");
+            sb.AppendLine("$settings.Hidden = $true");
+            sb.AppendLine("$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited");
+            sb.AppendLine("Register-ScheduledTask -TaskName 'AudioSwitcher' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Switches the default audio output device with a global hotkey.' -Force | Out-Null");
+            return sb.ToString();
+        }
+
+        private static string DisableScript()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("$ErrorActionPreference = 'Stop'");
+            sb.AppendLine("Unregister-ScheduledTask -TaskName 'AudioSwitcher' -Confirm:$false");
+            return sb.ToString();
+        }
+    }
+
+    // =====================================================================
+    //  HOTKEYBOX - a text box that records the combination you press in it.
+    // =====================================================================
+    internal sealed class HotkeyBox : TextBox
+    {
+        private int modifiers;
+        private int virtualKey;
+
+        public HotkeyBox()
+        {
+            ReadOnly = true;
+            ShortcutsEnabled = false;
+            Cursor = Cursors.Hand;
+            BackColor = SystemColors.Window;
+        }
+
+        public string Combination
+        {
+            get { return HotkeySpec.Format(modifiers, virtualKey); }
+            set
+            {
+                int m, v;
+                if (HotkeySpec.TryParse(value, out m, out v)) { modifiers = m; virtualKey = v; }
+                else { modifiers = 0; virtualKey = 0; }
+                Text = HotkeySpec.Format(modifiers, virtualKey);
+            }
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            Keys key = keyData & Keys.KeyCode;
+            if (key == Keys.Back || key == Keys.Delete)
+            {
+                modifiers = 0;
+                virtualKey = 0;
+                Text = "";
+                return true;
+            }
+            if (key == Keys.ControlKey || key == Keys.ShiftKey || key == Keys.Menu ||
+                key == Keys.LWin || key == Keys.RWin || key == Keys.None)
+                return true;
+
+            int mods = 0;
+            if ((keyData & Keys.Control) == Keys.Control) mods |= 0x0002;
+            if ((keyData & Keys.Alt) == Keys.Alt) mods |= 0x0001;
+            if ((keyData & Keys.Shift) == Keys.Shift) mods |= 0x0004;
+
+            if (mods == 0)
+            {
+                // A global hotkey needs at least one modifier, or it would eat the key everywhere.
+                SystemSounds.Beep.Play();
+                return true;
+            }
+            if (HotkeySpec.KeyName((int)key) == null)
+            {
+                SystemSounds.Beep.Play();
+                return true;
+            }
+
+            modifiers = mods;
+            virtualKey = (int)key;
+            Text = HotkeySpec.Format(modifiers, virtualKey);
+            return true;
+        }
+    }
+
+    // =====================================================================
+    //  SETTINGS - everything the ini holds, in a window, applied on Save.
+    // =====================================================================
+    internal sealed class SettingsForm : Form
+    {
+        private readonly App app;
+
+        private readonly HotkeyBox outputKey = new HotkeyBox();
+        private readonly HotkeyBox inputKey = new HotkeyBox();
+        private readonly CheckBox inputEnabled = new CheckBox();
+        private readonly TextBox devices = new TextBox();
+        private readonly TextBox exclude = new TextBox();
+        private readonly TextBox devicesInput = new TextBox();
+        private readonly TextBox excludeInput = new TextBox();
+        private readonly TextBox detected = new TextBox();
+        private readonly CheckBox showOverlay = new CheckBox();
+        private readonly NumericUpDown holdMs = new NumericUpDown();
+        private readonly CheckBox startWithWindows = new CheckBox();
+        private readonly Label taskState = new Label();
+
+        private bool loading;
+
+        public SettingsForm(App owner)
+        {
+            app = owner;
+            SuspendLayout();
+
+            Text = "AudioSwitcher settings";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(580, 660);
+            Font = new Font("Segoe UI", 9f);
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            var hotkeys = new GroupBox();
+            hotkeys.Text = "Hotkeys";
+            hotkeys.Bounds = new Rectangle(12, 12, 556, 126);
+            Controls.Add(hotkeys);
+
+            AddLabel(hotkeys, "Switch the output device:", 14, 28);
+            outputKey.Bounds = new Rectangle(190, 25, 170, 24);
+            hotkeys.Controls.Add(outputKey);
+
+            AddLabel(hotkeys, "Switch the input device:", 14, 60);
+            inputKey.Bounds = new Rectangle(190, 57, 170, 24);
+            hotkeys.Controls.Add(inputKey);
+
+            inputEnabled.Text = "Enabled";
+            inputEnabled.Bounds = new Rectangle(374, 58, 90, 22);
+            inputEnabled.CheckedChanged += delegate { UpdateInputState(); };
+            hotkeys.Controls.Add(inputEnabled);
+
+            Label hint = AddLabel(hotkeys, "Click a box, then press the combination. A modifier (Ctrl, Alt, Shift, Win) is required. Backspace clears a box.", 14, 92);
+            hint.AutoSize = false;
+            hint.Bounds = new Rectangle(14, 90, 520, 26);
+            hint.ForeColor = SystemColors.GrayText;
+
+            var deviceGroup = new GroupBox();
+            deviceGroup.Text = "Devices";
+            deviceGroup.Bounds = new Rectangle(12, 148, 556, 302);
+            Controls.Add(deviceGroup);
+
+            AddLabel(deviceGroup, "Only these output devices (comma separated, empty means all):", 14, 24);
+            devices.Bounds = new Rectangle(14, 44, 520, 24);
+            deviceGroup.Controls.Add(devices);
+
+            AddLabel(deviceGroup, "Never use these output devices:", 14, 76);
+            exclude.Bounds = new Rectangle(14, 96, 520, 24);
+            deviceGroup.Controls.Add(exclude);
+
+            AddLabel(deviceGroup, "Only these input devices:", 14, 128);
+            devicesInput.Bounds = new Rectangle(14, 148, 520, 24);
+            deviceGroup.Controls.Add(devicesInput);
+
+            AddLabel(deviceGroup, "Never use these input devices:", 14, 180);
+            excludeInput.Bounds = new Rectangle(14, 200, 520, 24);
+            deviceGroup.Controls.Add(excludeInput);
+
+            AddLabel(deviceGroup, "Devices Windows reports right now (for reference):", 14, 230);
+            detected.Bounds = new Rectangle(14, 250, 520, 40);
+            detected.Multiline = true;
+            detected.ReadOnly = true;
+            detected.ScrollBars = ScrollBars.Vertical;
+            detected.BackColor = SystemColors.Window;
+            deviceGroup.Controls.Add(detected);
+
+            var overlayGroup = new GroupBox();
+            overlayGroup.Text = "Overlay";
+            overlayGroup.Bounds = new Rectangle(12, 460, 556, 76);
+            Controls.Add(overlayGroup);
+
+            showOverlay.Text = "Show the overlay when switching";
+            showOverlay.Bounds = new Rectangle(14, 28, 250, 22);
+            overlayGroup.Controls.Add(showOverlay);
+
+            AddLabel(overlayGroup, "Stays up for", 290, 30);
+            holdMs.Bounds = new Rectangle(374, 27, 80, 24);
+            holdMs.Minimum = 200;
+            holdMs.Maximum = 15000;
+            holdMs.Increment = 100;
+            overlayGroup.Controls.Add(holdMs);
+            AddLabel(overlayGroup, "ms", 462, 30);
+
+            var windowsGroup = new GroupBox();
+            windowsGroup.Text = "Windows";
+            windowsGroup.Bounds = new Rectangle(12, 546, 556, 60);
+            Controls.Add(windowsGroup);
+
+            startWithWindows.Text = "Start with Windows";
+            startWithWindows.Bounds = new Rectangle(14, 26, 150, 22);
+            windowsGroup.Controls.Add(startWithWindows);
+
+            taskState.Bounds = new Rectangle(180, 28, 360, 20);
+            taskState.ForeColor = SystemColors.GrayText;
+            windowsGroup.Controls.Add(taskState);
+
+            var save = new Button();
+            save.Text = "Save and apply";
+            save.Bounds = new Rectangle(300, 616, 130, 32);
+            save.Click += SaveClicked;
+            Controls.Add(save);
+
+            var cancel = new Button();
+            cancel.Text = "Cancel";
+            cancel.Bounds = new Rectangle(442, 616, 90, 32);
+            cancel.Click += delegate { Close(); };
+            Controls.Add(cancel);
+
+            var openIni = new Button();
+            openIni.Text = "Open the ini file";
+            openIni.Bounds = new Rectangle(12, 616, 130, 32);
+            openIni.Click += delegate { app.OpenConfigFile(); };
+            Controls.Add(openIni);
+
+            var reload = new Button();
+            reload.Text = "Reload from file";
+            reload.Bounds = new Rectangle(152, 616, 130, 32);
+            reload.Click += delegate { app.ReloadConfig(); LoadFromConfig(); };
+            Controls.Add(reload);
+
+            AcceptButton = save;
+            CancelButton = cancel;
+
+            ResumeLayout(false);
+            PerformLayout();
+        }
+
+        private static Label AddLabel(Control parent, string text, int x, int y)
+        {
+            var label = new Label();
+            label.Text = text;
+            label.AutoSize = true;
+            label.Location = new Point(x, y);
+            parent.Controls.Add(label);
+            return label;
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            LoadFromConfig();
+        }
+
+        private void UpdateInputState()
+        {
+            inputKey.Enabled = inputEnabled.Checked;
+        }
+
+        private void LoadFromConfig()
+        {
+            loading = true;
+            try
+            {
+                outputKey.Combination = Config.Hotkey;
+                inputEnabled.Checked = !string.IsNullOrEmpty(Config.HotkeyInput);
+                inputKey.Combination = Config.HotkeyInput;
+                devices.Text = string.Join(", ", Config.Devices.ToArray());
+                exclude.Text = string.Join(", ", Config.Exclude.ToArray());
+                devicesInput.Text = string.Join(", ", Config.DevicesInput.ToArray());
+                excludeInput.Text = string.Join(", ", Config.ExcludeInput.ToArray());
+                showOverlay.Checked = Config.ShowOverlay;
+                int hold = Config.HoldMs;
+                if (hold < holdMs.Minimum) hold = (int)holdMs.Minimum;
+                if (hold > holdMs.Maximum) hold = (int)holdMs.Maximum;
+                holdMs.Value = hold;
+
+                // The checkbox follows the real scheduled task, so removing the
+                // task by hand shows up here as off.
+                bool registered = Startup.IsEnabled();
+                startWithWindows.Checked = registered;
+                taskState.Text = registered
+                    ? "Logon task 'AudioSwitcher' is registered."
+                    : "No logon task is registered.";
+
+                detected.Text = DescribeDevices();
+            }
+            finally
+            {
+                loading = false;
+                UpdateInputState();
+            }
+        }
+
+        private static string DescribeDevices()
+        {
+            var sb = new StringBuilder();
+            sb.Append("OUTPUT: ");
+            sb.Append(Join(Audio.Devices(EDataFlow.Render)));
+            sb.Append("   INPUT: ");
+            sb.Append(Join(Audio.Devices(EDataFlow.Capture)));
+            return sb.ToString();
+        }
+
+        private static string Join(List<AudioDevice> devices)
+        {
+            var names = new List<string>();
+            foreach (AudioDevice device in devices)
+            {
+                names.Add(string.Equals(device.ShortName, device.Name, StringComparison.OrdinalIgnoreCase)
+                    ? device.ShortName
+                    : device.ShortName + " (" + device.Name + ")");
+            }
+            return names.Count == 0 ? "none" : string.Join("; ", names.ToArray());
+        }
+
+        private void SaveClicked(object sender, EventArgs e)
+        {
+            if (loading) return;
+
+            string output = outputKey.Combination;
+            int m, v;
+            if (output.Length == 0 || !HotkeySpec.TryParse(output, out m, out v))
+            {
+                MessageBox.Show(this, "The output hotkey is empty or not a valid combination.",
+                    "AudioSwitcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            string input = inputEnabled.Checked ? inputKey.Combination : "";
+            if (inputEnabled.Checked)
+            {
+                if (input.Length == 0 || !HotkeySpec.TryParse(input, out m, out v))
+                {
+                    MessageBox.Show(this, "Turn input switching off, or give it a valid combination.",
+                        "AudioSwitcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (string.Equals(input, output, StringComparison.OrdinalIgnoreCase))
+                {
+                    MessageBox.Show(this, "The two hotkeys must be different.",
+                        "AudioSwitcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+
+            // Start with Windows first: it is the one change that talks to Windows
+            // and can fail, and a failure should leave the rest of the dialog open.
+            bool wantTask = startWithWindows.Checked;
+            if (wantTask != Startup.IsEnabled())
+            {
+                string error;
+                if (!Startup.Set(wantTask, out error))
+                {
+                    MessageBox.Show(this, "Windows did not change the logon task:\n\n" + error,
+                        "AudioSwitcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    bool now = Startup.IsEnabled();
+                    startWithWindows.Checked = now;
+                    taskState.Text = now ? "Logon task 'AudioSwitcher' is registered." : "No logon task is registered.";
+                    return;
+                }
+                taskState.Text = wantTask ? "Logon task 'AudioSwitcher' is registered." : "No logon task is registered.";
+            }
+
+            Config.Hotkey = output;
+            Config.HotkeyInput = input;
+            Config.Devices = SplitList(devices.Text);
+            Config.Exclude = SplitList(exclude.Text);
+            Config.DevicesInput = SplitList(devicesInput.Text);
+            Config.ExcludeInput = SplitList(excludeInput.Text);
+            Config.ShowOverlay = showOverlay.Checked;
+            Config.HoldMs = (int)holdMs.Value;
+
+            string problem = app.ApplySettings();
+            if (problem.Length > 0)
+            {
+                MessageBox.Show(this, problem, "AudioSwitcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            Close();
+        }
+
+        private static List<string> SplitList(string value)
+        {
+            var list = new List<string>();
+            if (value == null) return list;
+            foreach (string part in value.Split(','))
+            {
+                string name = part.Trim();
+                if (name.Length > 0) list.Add(name);
+            }
+            return list;
+        }
     }
 
     // =====================================================================
@@ -896,7 +1554,13 @@ namespace AudioSwitcher
         private string shownDeviceId = "";
         private Channel shownChannel = Channel.Output;
 
-        public App()
+        private NotifyIcon tray;
+        private SettingsForm settings;
+        private FileSystemWatcher configWatcher;
+        private System.Windows.Forms.Timer configTimer;
+        private DateTime selfSaved = DateTime.MinValue;
+
+        public App(bool openSettings)
         {
             Config.Load();
             State.Load();
@@ -912,26 +1576,169 @@ namespace AudioSwitcher
             overlay.NameClicked += OnNameClicked;
             overlay.VolumeChanged += OnVolumeChanged;
 
-            int modifiers, virtualKey;
-            bool outputOk = HotkeySpec.TryParse(Config.Hotkey, out modifiers, out virtualKey)
-                            && hotkey.Register(modifiers, virtualKey, HotkeyWindow.OutputId);
-            if (!outputOk) Log("The output hotkey \"" + Config.Hotkey + "\" could not be registered.");
+            CreateTray();
+            WatchConfigFile();
 
-            bool inputOk = false;
-            if (!string.IsNullOrEmpty(Config.HotkeyInput))
+            string problem = ReRegisterHotkeys();
+            if (problem.Length > 0)
             {
-                inputOk = HotkeySpec.TryParse(Config.HotkeyInput, out modifiers, out virtualKey)
-                          && hotkey.Register(modifiers, virtualKey, HotkeyWindow.InputId);
-                if (!inputOk) Log("The input hotkey \"" + Config.HotkeyInput + "\" could not be registered.");
-            }
-
-            if (!outputOk && !inputOk)
-            {
-                ShowFatal("Neither hotkey could be registered. Another program may already be using them. Change Hotkey= and HotkeyInput= in AudioSwitcher.ini.");
-                return;
+                Log(problem.Replace("\r\n", " "));
+                if (tray != null)
+                {
+                    tray.BalloonTipTitle = "AudioSwitcher";
+                    tray.BalloonTipText = "A hotkey could not be registered. Click the tray icon to change it.";
+                    tray.ShowBalloonTip(6000);
+                }
             }
 
             Log("Started. Output hotkey " + Config.Hotkey + ", input hotkey " + (Config.HotkeyInput == "" ? "off" : Config.HotkeyInput) + ".");
+
+            if (openSettings) OpenSettings();
+        }
+
+        private void CreateTray()
+        {
+            tray = new NotifyIcon();
+            try { tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch { tray.Icon = SystemIcons.Application; }
+            tray.Text = "AudioSwitcher";
+
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("Settings...", null, delegate { OpenSettings(); });
+            menu.Items.Add("Open AudioSwitcher.ini", null, delegate { OpenConfigFile(); });
+            menu.Items.Add("Reload configuration", null, delegate { ReloadConfig(); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Exit", null, delegate { ExitApp(); });
+            tray.ContextMenuStrip = menu;
+
+            tray.MouseClick += delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left) OpenSettings();
+            };
+            tray.Visible = true;
+        }
+
+        public void OpenSettings()
+        {
+            try
+            {
+                if (settings == null || settings.IsDisposed)
+                {
+                    SettingsForm form = new SettingsForm(this);
+                    form.FormClosed += delegate { settings = null; };
+                    settings = form;
+                }
+                settings.Show();
+                if (settings.WindowState == FormWindowState.Minimized)
+                    settings.WindowState = FormWindowState.Normal;
+                settings.Activate();
+                settings.BringToFront();
+            }
+            catch (Exception ex)
+            {
+                Log("Could not open the settings window: " + ex.Message);
+            }
+        }
+
+        public void OpenConfigFile()
+        {
+            try
+            {
+                if (!File.Exists(Config.ConfigPath)) Config.Save();
+                Process.Start("notepad.exe", "\"" + Config.ConfigPath + "\"");
+            }
+            catch (Exception ex)
+            {
+                Log("Could not open the ini file: " + ex.Message);
+            }
+        }
+
+        // Re-reads the file, so a hand edit takes effect without a restart.
+        public void ReloadConfig()
+        {
+            Config.Load();
+            string problem = ReRegisterHotkeys();
+            Log("Configuration reloaded from " + Config.ConfigPath + (problem.Length > 0 ? " (" + problem.Replace("\r\n", " ") + ")" : "."));
+        }
+
+        // Writes the ini and puts the change into effect right away.
+        public string ApplySettings()
+        {
+            selfSaved = DateTime.UtcNow;
+            Config.Save();
+            string problem = ReRegisterHotkeys();
+            if (problem.Length == 0)
+                Log("Settings applied. Output hotkey " + Config.Hotkey + ", input hotkey " + (Config.HotkeyInput == "" ? "off" : Config.HotkeyInput) + ".");
+            else
+                Log("Settings saved but a hotkey is not active: " + problem.Replace("\r\n", " "));
+            return problem;
+        }
+
+        // Unregisters both, then registers what the config asks for now.
+        public string ReRegisterHotkeys()
+        {
+            try { hotkey.Unregister(); } catch { }
+
+            var problems = new List<string>();
+            int modifiers, virtualKey;
+            bool outputOk = HotkeySpec.TryParse(Config.Hotkey, out modifiers, out virtualKey)
+                            && hotkey.Register(modifiers, virtualKey, HotkeyWindow.OutputId);
+            if (!outputOk)
+                problems.Add("The output hotkey \"" + Config.Hotkey + "\" could not be registered. Another program may already be using it.");
+
+            if (!string.IsNullOrEmpty(Config.HotkeyInput))
+            {
+                bool inputOk = HotkeySpec.TryParse(Config.HotkeyInput, out modifiers, out virtualKey)
+                               && hotkey.Register(modifiers, virtualKey, HotkeyWindow.InputId);
+                if (!inputOk)
+                    problems.Add("The input hotkey \"" + Config.HotkeyInput + "\" could not be registered. Another program may already be using it.");
+            }
+
+            return problems.Count == 0 ? "" : string.Join("\r\n", problems.ToArray());
+        }
+
+        private void WatchConfigFile()
+        {
+            try
+            {
+                configWatcher = new FileSystemWatcher(Config.AppFolder, "AudioSwitcher.ini");
+                configWatcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName;
+                configWatcher.Changed += OnConfigFileChanged;
+                configWatcher.Created += OnConfigFileChanged;
+
+                configTimer = new System.Windows.Forms.Timer();
+                configTimer.Interval = 700;
+                configTimer.Tick += delegate
+                {
+                    configTimer.Stop();
+                    // Our own save already applied; do not undo it a moment later.
+                    if ((DateTime.UtcNow - selfSaved).TotalSeconds < 2) return;
+                    ReloadConfig();
+                };
+
+                configWatcher.EnableRaisingEvents = true;
+            }
+            catch (Exception ex)
+            {
+                Log("Could not watch the ini file: " + ex.Message);
+            }
+        }
+
+        private void OnConfigFileChanged(object sender, FileSystemEventArgs e)
+        {
+            if (configTimer == null) return;
+            try
+            {
+                configTimer.Stop();
+                configTimer.Start();
+            }
+            catch { }
+        }
+
+        private void ExitApp()
+        {
+            if (tray != null) tray.Visible = false;
+            Application.Exit();
         }
 
         private static EDataFlow FlowOf(Channel channel)
@@ -948,6 +1755,7 @@ namespace AudioSwitcher
 
         private void OnHotkey(int id)
         {
+            Log("Hotkey press received: " + (id == HotkeyWindow.InputId ? "input" : "output"));
             // A press that lands while a switch is running is dispatched right
             // after it. Allow exactly one of those, so a quick double press
             // toggles back, but a spammed key cannot build a backlog.
@@ -994,15 +1802,48 @@ namespace AudioSwitcher
         // Two devices can share a short name (his machine has two "Headset
         // Microphone" endpoints). Show the full name when that happens, so the
         // panel never leaves you guessing which one you are on.
+        // "Speaker" and "speakers" are the same word to a reader, so a plain string
+        // compare is not enough: case, spaces and a plural s are ignored when
+        // deciding whether two names would look alike on screen.
+        private static string NameKey(string name)
+        {
+            var key = new StringBuilder();
+            foreach (char c in (name ?? "").ToLowerInvariant())
+            {
+                if (char.IsLetterOrDigit(c)) key.Append(c);
+            }
+            string text = key.ToString();
+            if (text.Length > 1 && text.EndsWith("s", StringComparison.Ordinal))
+                text = text.Substring(0, text.Length - 1);
+            return text;
+        }
+
         private static string DisplayNameFor(AudioDevice device, List<AudioDevice> devices)
         {
+            string key = NameKey(device.ShortName);
             int sameShortName = 0;
             foreach (AudioDevice other in devices)
             {
-                if (string.Equals(other.ShortName, device.ShortName, StringComparison.OrdinalIgnoreCase))
+                if (NameKey(other.ShortName) == key)
                     sameShortName++;
             }
-            return sameShortName > 1 ? device.Name : device.ShortName;
+            if (sameShortName <= 1) return device.ShortName;
+
+            // Two devices with the same short name: lead with the hardware, not
+            // with the word they share.
+            string adapter = device.AdapterName;
+            if (adapter.Length == 0) return device.Name;
+
+            // Compare adapters only against the devices this one is confused with.
+            // A second Realtek endpoint elsewhere in the list does not matter here.
+            foreach (AudioDevice other in devices)
+            {
+                if (ReferenceEquals(other, device)) continue;
+                if (NameKey(other.ShortName) != key) continue;
+                if (string.Equals(other.AdapterName, adapter, StringComparison.OrdinalIgnoreCase))
+                    return device.Name;   // even the adapters collide: keep the whole name
+            }
+            return adapter;
         }
 
         private void SwitchTo(Channel channel, string targetName)
@@ -1026,7 +1867,7 @@ namespace AudioSwitcher
                     shownDeviceId = only.Id;
                     shownChannel = channel;
                     if (Config.ShowOverlay)
-                        overlay.ShowPanel(DisplayNameFor(only, devices), Detail(onlyLevel, channel), onlyLevel, Config.HoldMs, false, channel == Channel.Input);
+                        overlay.ShowPanel(DisplayNameFor(only, devices), Detail(onlyLevel, channel), onlyLevel, Config.HoldMs, false, channel == Channel.Input, only.Name);
                     return;
                 }
 
@@ -1040,8 +1881,7 @@ namespace AudioSwitcher
                 }
 
                 AudioDevice next;
-                if (!string.IsNullOrEmpty(targetName))
-                {
+                if (!string.IsNullOrEmpty(targetName))                {
                     next = devices.Find(d => d.Matches(targetName)) ?? devices[0];
                 }
                 else if (current == null)
@@ -1072,7 +1912,7 @@ namespace AudioSwitcher
                 shownDeviceId = next.Id;
                 shownChannel = channel;
                 if (Config.ShowOverlay)
-                    overlay.ShowPanel(DisplayNameFor(next, devices), Detail(target, channel), target, Config.HoldMs, false, channel == Channel.Input);
+                    overlay.ShowPanel(DisplayNameFor(next, devices), Detail(target, channel), target, Config.HoldMs, false, channel == Channel.Input, next.Name);
 
                 Audio.SetDefault(next.Id);
 
@@ -1157,7 +1997,7 @@ namespace AudioSwitcher
         private void ShowProblem(Channel channel, string message)
         {
             if (!Config.ShowOverlay) return;
-            overlay.ShowPanel("Audio switch failed", message, -1, 3000, true, channel == Channel.Input);
+            overlay.ShowPanel("Audio switch failed", message, -1, 3000, true, channel == Channel.Input, "");
         }
 
         private static void ShowFatal(string message)
@@ -1180,6 +2020,28 @@ namespace AudioSwitcher
             if (disposing)
             {
                 try { hotkey.Unregister(); } catch { }
+                if (configWatcher != null)
+                {
+                    try { configWatcher.EnableRaisingEvents = false; } catch { }
+                    configWatcher.Dispose();
+                    configWatcher = null;
+                }
+                if (configTimer != null)
+                {
+                    configTimer.Dispose();
+                    configTimer = null;
+                }
+                if (tray != null)
+                {
+                    tray.Visible = false;
+                    tray.Dispose();
+                    tray = null;
+                }
+                if (settings != null)
+                {
+                    try { settings.Dispose(); } catch { }
+                    settings = null;
+                }
                 hotkey.Dispose();
                 overlay.Dispose();
             }
@@ -1198,6 +2060,8 @@ namespace AudioSwitcher
                 return;
             }
 
+            bool openSettings = args != null && args.Length > 0 && args[0] == "--settings";
+
             bool created;
             using (var mutex = new Mutex(true, @"Local\AudioSwitcher", out created))
             {
@@ -1206,7 +2070,7 @@ namespace AudioSwitcher
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
 
-                var app = new App();
+                var app = new App(openSettings);
                 Application.Run(app);
             }
         }
@@ -1222,6 +2086,7 @@ namespace AudioSwitcher
             State.Load();
             report.AppendLine("Config file: " + Config.ConfigPath);
             report.AppendLine("Hotkey=" + Config.Hotkey + "   HotkeyInput=" + Config.HotkeyInput);
+            report.AppendLine("Start with Windows (logon task registered)=" + (Startup.IsEnabled() ? "yes" : "no"));
             report.AppendLine();
 
             foreach (EDataFlow flow in new[] { EDataFlow.Render, EDataFlow.Capture })

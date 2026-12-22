@@ -17,6 +17,11 @@ Press one hotkey to move between your headset and your speakers, and a second on
   - **drag the volume bar** (or click a point on it) to set that device's level, and the level is remembered
 - **Never takes focus.** The overlay is a `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW` window. Clicking it does not activate it, so the foreground window never changes. That is what makes it safe to use inside a game.
 - **No console, no taskbar button, one instance.** It is a plain WinForms app, not a script host.
+- **Mouse wheel over the panel** moves the volume in small steps, 2% a notch, on the output and the input panel alike. The panel does not move and the number follows the wheel the same way it follows the drag. The notch is used by the panel, so the app underneath does not scroll.
+- **A tray icon and a real settings window.** Left-click the tray icon to open Settings: both hotkeys, the include and exclude filters for output and input, the overlay and how long it stays, and Start with Windows. Save applies everything immediately, with no file to edit and no restart.
+- **Start with Windows is a real logon task.** Ticking the box registers the scheduled task, unticking it removes the task, and the box reads the task's actual state when the window opens, so a task deleted by hand shows as off.
+- **Names that tell two devices apart.** When two devices would look the same on screen ("Speaker" and "speakers"), the panel shows the hardware instead: "Realtek Audio", "DualSense Wireless Controller".
+- **The picture follows the device.** A speaker for speakers, a headphone for headphones and headsets, a microphone for microphones, on both panels.
 - **Starts with Windows** through a scheduled task, so the hotkey works after every boot.
 
 ## Requirements
@@ -49,9 +54,11 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 Everything lives in `AudioSwitcher.ini`, next to the exe. It is created with defaults on first run.
 
+You never have to open that file. Left-click the tray icon for a settings window that covers every option below and applies it the moment you save. The ini stays the on-disk store, and the window has two buttons for anyone who wants it: **Open the ini file** and **Reload from file**. A hand edit to the ini is picked up within a second, without a restart.
+
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `Hotkey` | `Ctrl+Alt+F10` | Output device. Ctrl, Alt, Shift and Win can be combined with a letter, a digit or F1-F24. After changing it, restart the app. |
+| `Hotkey` | `Ctrl+Alt+F10` | Output device. Ctrl, Alt, Shift and Win can be combined with a letter, a digit or F1-F24. Change it in the settings window and it takes effect at once. |
 | `HotkeyInput` | `Ctrl+Alt+F9` | Input device. Empty turns input switching off. |
 | `Devices` | empty | Optional include filter. Empty means every active output device, which is what you want on a new machine. |
 | `Exclude` | empty | Optional. Devices to leave out of the cycle, for example a controller that Windows lists as a speaker. |
@@ -100,3 +107,4 @@ Microphone levels are the one thing that depends on the driver. Windows only exp
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
