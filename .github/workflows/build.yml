@@ -1,0 +1,30 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with the C# compiler that ships with Windows
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) {
+            $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+          }
+          if (-not (Test-Path $csc)) { throw "csc.exe not found" }
+          & $csc /nologo /target:winexe /optimize+ /platform:anycpu /out:AudioSwitcher.exe `
+            /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\AudioSwitcher.cs
+          if ($LASTEXITCODE -ne 0) { throw "csc failed with exit code $LASTEXITCODE" }
+          $f = Get-Item AudioSwitcher.exe
+          "Built {0:N0} bytes" -f $f.Length
