@@ -1,0 +1,16 @@
+# build output
+AudioSwitcher.exe
+*.pdb
+
+# per-machine files, created at runtime
+AudioSwitcher.ini
+state.ini
+AudioSwitcher.log
+
+# editor and OS noise
+.vs/
+.vscode/
+*.user
+Thumbs.db
+desktop.ini
+AudioSwitcher.diagnose.txt

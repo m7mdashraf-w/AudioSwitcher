@@ -1,0 +1,102 @@
+# AudioSwitcher
+
+A Windows output switcher with one thing the others do not have: **an overlay you can actually touch that never takes focus.**
+
+Press one hotkey to move between your headset and your speakers, and a second one to move between your microphones. Each device remembers its own volume. The small panel that confirms the change stays on top of a fullscreen game, lets you click the device name to switch back, and lets you drag the volume bar with the mouse, all without the game ever losing focus.
+
+![The overlay](screenshots/overlay.png)
+
+## What it does
+
+- **Two global hotkeys**: one cycles the default output device, one cycles the default input device (microphone). Either can be turned off.
+- **Microphone volume too.** Where the driver exposes it, dragging the bar sets the microphone level, with the same per-device memory.
+- **Per-device volume memory.** Every output device keeps its own level. Switch away and back, and it comes back exactly where you left it, not at one shared level.
+- **An interactive overlay.** It appears above the taskbar, centred, and fades out on its own:
+  - pointer over it holds it open, moving away starts the fade
+  - **click the device name** to switch to the other device, the panel updates in place
+  - **drag the volume bar** (or click a point on it) to set that device's level, and the level is remembered
+- **Never takes focus.** The overlay is a `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW` window. Clicking it does not activate it, so the foreground window never changes. That is what makes it safe to use inside a game.
+- **No console, no taskbar button, one instance.** It is a plain WinForms app, not a script host.
+- **Starts with Windows** through a scheduled task, so the hotkey works after every boot.
+
+## Requirements
+
+- Windows 10 or 11, 64-bit or 32-bit.
+- .NET Framework 4.x, which is part of Windows. Nothing to install, no runtime to download.
+- Nothing else. No AutoHotkey, no NirSoft tools, no third-party binaries.
+
+## Build
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+This calls the C# compiler that ships with Windows (`csc.exe`) and produces `AudioSwitcher.exe`. There is no SDK, no NuGet and no internet in the build path.
+
+## Install
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+It registers a scheduled task called `AudioSwitcher` that runs at logon, starts the app now, and adds a Start Menu shortcut you can double-click to start it by hand. To remove everything:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
+```
+
+## Hotkey and config
+
+Everything lives in `AudioSwitcher.ini`, next to the exe. It is created with defaults on first run.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `Hotkey` | `Ctrl+Alt+F10` | Output device. Ctrl, Alt, Shift and Win can be combined with a letter, a digit or F1-F24. After changing it, restart the app. |
+| `HotkeyInput` | `Ctrl+Alt+F9` | Input device. Empty turns input switching off. |
+| `Devices` | empty | Optional include filter. Empty means every active output device, which is what you want on a new machine. |
+| `Exclude` | empty | Optional. Devices to leave out of the cycle, for example a controller that Windows lists as a speaker. |
+| `DevicesInput` | empty | Optional include filter for input devices. |
+| `ExcludeInput` | empty | Optional exclude filter for input devices. |
+| `HoldMs` | `1400` | How long the overlay stays up before fading, in milliseconds. |
+| `ShowOverlay` | `1` | Set to `0` for a silent switcher with no overlay at all. |
+
+**Nothing needs configuring.** The device list is read from Windows every time you press the hotkey, so a new machine works with no config at all, and a device you plug in is picked up on the next press without restarting.
+
+The cycle order is **by device name, alphabetically** (`Headphone`, `Speaker`, `Speakers`...). That order is stable across reboots, which the raw Windows enumeration order is not.
+
+Filter names can be written either short (`Headphone`) or as the full name Windows reports (`Headphone (Realtek(R) Audio)`). Both match. A typical filter is a controller that shows up as an output device: `Exclude=Speakers`.
+
+When two devices share a short name (two devices both called "Headset Microphone", for example), use the full name to target just one of them: `ExcludeInput=Headset Microphone (2- DualSense Wireless Controller)`.
+
+Volume memory is kept in `state.ini`, one `level<TAB>endpoint id<TAB>device name` line per device. It is keyed on the endpoint id rather than the name, so renaming a device does not lose its level, and the name is kept beside it only so the file is readable. You can edit the level by hand.
+
+## How it works
+
+- **Default device** is read and set through Core Audio: `IMMDeviceEnumerator` for enumeration, `IMMDevice.Activate` for `IAudioEndpointVolume` (volume), and `IPolicyConfig` for changing the default endpoint.
+- **Hotkey** is `RegisterHotKey` on a hidden window, registered with `MOD_NOREPEAT` so holding the key cannot queue a pile of switches. One press that arrives mid-switch is allowed through, so a quick double press toggles back; a spammed key cannot build a backlog.
+- **Overlay** is a `Form` overriding `CreateParams` to add `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, shown with `SW_SHOWNOACTIVATE`, drawn by hand with GDI+, animated by a timer, and hidden (not just transparent) when it is done, so it can never sit invisibly over the screen eating clicks.
+- **State** is a plain text file, saved after every switch and every volume change.
+- **Devices are enumerated on every press**, never cached, and the cycle is sorted by name. If the device you are leaving has disappeared, the next press falls back to the first device in the cycle instead of failing, and a device that comes back is picked up with its remembered level.
+
+## When something looks wrong
+
+```powershell
+.\AudioSwitcher.exe --diagnose
+```
+
+writes `AudioSwitcher.diagnose.txt` next to the exe: every output and input endpoint, its current level, whether Windows lets this program change that level, and what is remembered for it. If a device misbehaves, that file says why.
+
+Microphone levels are the one thing that depends on the driver. Windows only exposes a settable level for a microphone when the driver provides one; where it does not, the panel says "volume not adjustable by Windows" and the bar is left out, while switching still works.
+
+## Limitations
+
+- **Fullscreen exclusive games.** No normal window can draw over a game that is running true exclusive fullscreen. The overlay works over borderless and windowed fullscreen, which is what most games including Rocket League use by default. If a game covers the overlay, set it to borderless windowed.
+- `IPolicyConfig` is undocumented, though stable since Windows 7 and used by essentially every audio switcher on Windows. If a future Windows release changes it, changing the default device would break while the rest keeps working.
+- Volume memory is keyed by device name. Renaming a device in Windows starts it fresh.
+- One hotkey per side. There is no per-device hotkey and no tray menu.
+- Microphone volume is only adjustable where the driver exposes an endpoint volume. Most do; some USB interfaces and virtual cables do not.
+- The overlay is drawn on the primary screen.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
